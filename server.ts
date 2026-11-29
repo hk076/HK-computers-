@@ -420,7 +420,7 @@ function sanitizeString(input: unknown, maxLen = 5000): string {
 // --- Express App Setup ---
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '14mb' }));
 
 // Security headers (preserve iframe embedding for AI Studio preview)
 app.use((_req, res, next) => {

@@ -42,6 +42,7 @@ import { WeddingOpeningExperience } from './WeddingOpeningExperience.tsx';
 import { IndianPatrikaBooklet } from './IndianPatrikaBooklet.tsx';
 import { InteractiveWeddingTemplates } from './InteractiveWeddingTemplates.tsx';
 import { AuthenticIndian3DCardStage } from './AuthenticIndian3DCardStage.tsx';
+import { CustomCodeTemplateRenderer } from './CustomCodeTemplateRenderer.tsx';
 import { WeddingAudioPlayer } from './WeddingAudioPlayer.tsx';
 import { Reveal, RevealGroup, RevealItem } from './Reveal.tsx';
 import { Wedding3DText } from './Wedding3DText.tsx';
@@ -312,16 +313,23 @@ export function WeddingInvitationRenderer({
     a.remove();
   };
 
+  const useCustomCodeTemplate = Boolean(
+    template.codeStudioEnabled && template.publishedCode?.files
+  );
+
   const useIndianLocalCard =
-    isIndianLocalCardTemplate(template.slug) ||
-    template.collection === 'indian_local_print';
+    !useCustomCodeTemplate &&
+    (isIndianLocalCardTemplate(template.slug) ||
+      template.collection === 'indian_local_print');
 
   const useInteractiveWebsite =
+    !useCustomCodeTemplate &&
     !useIndianLocalCard &&
     (isInteractiveWebsiteTemplate(template.slug) ||
       template.collection === 'interactive_website');
 
   const useIndianPatrikaBooklet =
+    !useCustomCodeTemplate &&
     !useIndianLocalCard &&
     !useInteractiveWebsite &&
     (isIndianHeritageTemplate(template.slug) ||
@@ -816,8 +824,52 @@ export function WeddingInvitationRenderer({
         color: textCol,
       }}
     >
-      {/* 5 PREMIUM INTERACTIVE WEDDING WEBSITE TEMPLATES (Own Bespoke Openings & Layouts) */}
-      {useInteractiveWebsite ? (
+      {/* ADMIN CODE STUDIO CUSTOM TEMPLATES (Sandboxed HTML/CSS/JS Runtime) */}
+      {useCustomCodeTemplate ? (
+        <CustomCodeTemplateRenderer
+          invitation={invitation}
+          template={template}
+          personalizedGuest={personalizedGuest}
+          previewMode={previewMode}
+          compact={compact}
+          canonicalUrl={canonicalUrl}
+          qrDataUrl={qrDataUrl}
+          waShareHref={waShareHref}
+          copied={copied}
+          onCopyLink={handleCopyLink}
+          onOpenExportStudio={(t) => {
+            setExportStudioTab(t);
+            setExportStudioOpen(true);
+          }}
+          showRsvp={showRsvp}
+          showWishes={showWishes}
+          rsvpState={{
+            name: rsvpName,
+            setName: setRsvpName,
+            phone: rsvpPhone,
+            setPhone: setRsvpPhone,
+            count: rsvpCount,
+            setCount: setRsvpCount,
+            attendance: rsvpAttendance,
+            setAttendance: setRsvpAttendance,
+            note: rsvpNote,
+            setNote: setRsvpNote,
+            submitting: rsvpSubmitting,
+            feedback: rsvpFeedback,
+            onSubmit: handleRsvpSubmit,
+          }}
+          wishState={{
+            wishes: localWishes,
+            name: wishName,
+            setName: setWishName,
+            text: wishText,
+            setText: setWishText,
+            submitting: wishSubmitting,
+            feedback: wishFeedback,
+            onSubmit: handleWishSubmit,
+          }}
+        />
+      ) : useInteractiveWebsite ? (
         <InteractiveWeddingTemplates
           invitation={invitation}
           template={template}

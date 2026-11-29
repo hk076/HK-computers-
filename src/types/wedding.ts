@@ -316,12 +316,115 @@ export interface WeddingCardPage {
   enabled?: boolean;
 }
 
+export type WeddingTemplateCodeType =
+  | 'digital_website'
+  | 'printable_pdf'
+  | 'png_jpg_card'
+  | 'hybrid_qr';
+
+export type WeddingTemplateCodeAssetFolder =
+  | 'music'
+  | 'images'
+  | 'videos'
+  | 'ornaments'
+  | 'fonts';
+
+export interface WeddingTemplateCustomizableSchema {
+  bride_name: boolean;
+  groom_name: boolean;
+  wedding_date: boolean;
+  wedding_time?: boolean;
+  venue: boolean;
+  venue_city?: boolean;
+  family_details: boolean;
+  events?: boolean;
+  photos: boolean;
+  music: boolean;
+  text_color: boolean;
+  font_style: boolean;
+  animations: boolean;
+  rsvp?: boolean;
+  qr_code?: boolean;
+}
+
+export interface WeddingTemplateAudioSceneConfig {
+  scene: 'global' | 'opening' | 'card_reveal' | 'events' | 'gallery' | 'rsvp';
+  trackId?: string;
+  audioUrl?: string;
+  volume?: number; // 0 to 1
+  loop?: boolean;
+  fadeInMs?: number; // default 3000
+  fadeOutMs?: number; // default 450
+  startAtSec?: number;
+}
+
+export interface WeddingTemplateCodeAsset {
+  id: string;
+  name: string;
+  folder: WeddingTemplateCodeAssetFolder;
+  url: string;
+  mime: string;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+export interface WeddingTemplateCodeFiles {
+  indexHtml: string;
+  stylesCss: string;
+  animationsCss: string;
+  scriptJs: string;
+  templateJson: string;
+  ornamentsSvg: string;
+}
+
+export interface WeddingTemplateCodeVersion {
+  versionNumber: number;
+  createdAt: string;
+  createdBy: string;
+  notes: string;
+  status: 'draft' | 'published' | 'backup';
+  files: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+}
+
+export interface WeddingTemplateCodeProject {
+  id: string;
+  templateId: string;
+  templateSlug: string;
+  name: string;
+  templateType: WeddingTemplateCodeType;
+  status: 'draft' | 'published';
+  activeVersion: number;
+  draftFiles: WeddingTemplateCodeFiles;
+  publishedFiles?: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+  versions: WeddingTemplateCodeVersion[];
+  createdAt: string;
+  updatedAt: string;
+  updatedBy: string;
+  publishedAt?: string;
+}
+
+export interface WeddingTemplatePublishedCode {
+  templateType: WeddingTemplateCodeType;
+  versionNumber: number;
+  files: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+  publishedAt?: string;
+}
+
 export interface WeddingTemplate {
   id: string;
   slug: WeddingTemplateSlug;
   name: string;
   hindiName?: string;
   collection?: 'classic' | 'indian_heritage' | 'interactive_website' | 'indian_local_print';
+  templateType?: WeddingTemplateCodeType;
+  codeStudioEnabled?: boolean;
+  codeProjectId?: string;
+  codeVersion?: number;
+  customizableSchema?: WeddingTemplateCustomizableSchema;
+  publishedCode?: WeddingTemplatePublishedCode;
   category: WeddingCategorySlug;
   tier: WeddingPackageTier;
   featured: boolean;
@@ -757,6 +860,7 @@ export interface WeddingDatabase {
   guests?: WeddingGuest[];
   guestTokens?: WeddingGuestToken[];
   reminders?: WeddingReminder[];
+  templateCodeProjects?: WeddingTemplateCodeProject[];
   settings: WeddingSettings;
 }
 

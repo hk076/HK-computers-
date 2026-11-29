@@ -27,11 +27,15 @@ import {
   isIndianLocalCardTemplate,
 } from '../../data/indianLocalCardTemplates.ts';
 import {
-  downloadHighResPngFromNode,
+  downloadHighResImageFromNode,
   downloadPremiumPdfFromNodes,
   exportAnimatedInvitationVideo,
+  exportCodeTemplateToImage,
+  exportCodeTemplateToPdf,
+  type ExportImageFormat,
   type ExportPdfPageSize,
 } from '../../utils/weddingCardExport.ts';
+import { compileTemplateCodeDocument } from '../../utils/templateCodeEngine.ts';
 import { resolveWeddingMusicPreset } from '../../data/interactiveTemplatesData.ts';
 
 function getExportCardDimensions(
@@ -74,7 +78,8 @@ export function WeddingExportStudioModal({
 }: WeddingExportStudioModalProps) {
   const [tab, setTab] = useState<ExportStudioTab>(initialTab);
 
-  // PNG Controls
+  // PNG / JPG Controls
+  const [imageFormat, setImageFormat] = useState<ExportImageFormat>('png');
   const [pngScale, setPngScale] = useState<1 | 2 | 3>(2);
   const [pngLayout, setPngLayout] = useState<ExportCardLayout>('portrait');
   const [pngScope, setPngScope] = useState<ExportCardScope>('full_invitation');
@@ -95,13 +100,35 @@ export function WeddingExportStudioModal({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Admin Code Studio custom-coded template detection
+  const isCodeStudioExport = Boolean(
+    template.codeStudioEnabled && template.publishedCode?.files
+  );
+
+  const codeStudioPrintPreviewDoc = useMemo(() => {
+    if (!isCodeStudioExport || !template.publishedCode) return '';
+    return compileTemplateCodeDocument(
+      template.publishedCode.files,
+      template.publishedCode.assets || [],
+      {
+        invitation,
+        template,
+        qrDataUrl,
+        mode: tab === 'pdf' ? 'pdf_preview' : 'png_preview',
+        staticExportMode: true,
+        assetBaseUrl: typeof window !== 'undefined' ? window.location.origin : '',
+      }
+    );
+  }, [isCodeStudioExport, template, invitation, qrDataUrl, tab]);
+
   // Authentic Indian Local Print Card detection & page deck
   const isLocalCardExport = useMemo(
     () =>
-      isIndianLocalCardTemplate(template.slug) ||
-      template.collection === 'indian_local_print' ||
-      (Array.isArray(invitation.customPages) && invitation.customPages.length > 0),
-    [template.slug, template.collection, invitation.customPages]
+      !isCodeStudioExport &&
+      (isIndianLocalCardTemplate(template.slug) ||
+        template.collection === 'indian_local_print' ||
+        (Array.isArray(invitation.customPages) && invitation.customPages.length > 0)),
+    [isCodeStudioExport, template.slug, template.collection, invitation.customPages]
   );
 
   const localExportPages = useMemo<WeddingCardPage[]>(() => {
@@ -189,8 +216,6 @@ export function WeddingExportStudioModal({
   if (!open) return null;
 
   const handleDownloadPng = async () => {
-    const targetNode = isLocalCardExport ? localPngCaptureRef.current : pngCaptureRef.current;
-    if (!targetNode) return;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -201,22 +226,49 @@ export function WeddingExportStudioModal({
             pngLayout === 'custom' ? customW : undefined,
             pngLayout === 'custom' ? customH : undefined
           );
+      const ext = imageFormat === 'jpg' ? 'jpg' : 'png';
+
+      if (isCodeStudioExport && template.publishedCode) {
+        await exportCodeTemplateToImage({
+          files: template.publishedCode.files,
+          assets: template.publishedCode.assets || [],
+          invitation,
+          template,
+          format: imageFormat,
+          pixelRatio: pngScale,
+          widthPx: dims.width,
+          heightPx: dims.height,
+          pageIndex: pngScope === 'individual_card' ? 0 : undefined,
+          filename: `${safeSlug}-${pngLayout}-${pngScale}x.${ext}`,
+          qrDataUrl,
+          shareUrl,
+        });
+        setStatusMsg({
+          ok: true,
+          text: `Downloaded exact-match ${Math.round(dims.width * pngScale)}×${Math.round(dims.height * pngScale)}px ${ext.toUpperCase()} from Code Studio template.`,
+        });
+        return;
+      }
+
+      const targetNode = isLocalCardExport ? localPngCaptureRef.current : pngCaptureRef.current;
+      if (!targetNode) return;
       const pageSuffix = isLocalCardExport ? `-page${safeLocalPageIdx + 1}` : '';
-      await downloadHighResPngFromNode({
+      await downloadHighResImageFromNode({
         node: targetNode,
-        filename: `${safeSlug}${pageSuffix}-${pngLayout}-${pngScale}x.png`,
+        format: imageFormat,
+        filename: `${safeSlug}${pageSuffix}-${pngLayout}-${pngScale}x.${ext}`,
         pixelRatio: pngScale,
       });
       setStatusMsg({
         ok: true,
         text: isLocalCardExport
-          ? `Downloaded Page ${safeLocalPageIdx + 1} (${activeLocalPage?.titleHi || activeLocalPage?.title || 'Card'}) at ${Math.round(dims.width * pngScale)}×${Math.round(dims.height * pngScale)}px Print-Ready PNG.`
-          : `Downloaded ${Math.round(dims.width * pngScale)}×${Math.round(dims.height * pngScale)}px 3D Print-Ready PNG.`,
+          ? `Downloaded Page ${safeLocalPageIdx + 1} (${activeLocalPage?.titleHi || activeLocalPage?.title || 'Card'}) at ${Math.round(dims.width * pngScale)}×${Math.round(dims.height * pngScale)}px Print-Ready ${ext.toUpperCase()}.`
+          : `Downloaded ${Math.round(dims.width * pngScale)}×${Math.round(dims.height * pngScale)}px 3D Print-Ready ${ext.toUpperCase()}.`,
       });
     } catch (err) {
       setStatusMsg({
         ok: false,
-        text: err instanceof Error ? err.message : 'PNG export failed. Please retry.',
+        text: err instanceof Error ? err.message : 'Image export failed. Please retry.',
       });
     } finally {
       setBusy(false);
@@ -227,6 +279,27 @@ export function WeddingExportStudioModal({
     setBusy(true);
     setStatusMsg(null);
     try {
+      if (isCodeStudioExport && template.publishedCode) {
+        const res = await exportCodeTemplateToPdf({
+          files: template.publishedCode.files,
+          assets: template.publishedCode.assets || [],
+          invitation,
+          template,
+          pageSize: pdfFormat,
+          orientation: pdfOrientation,
+          pixelRatio: 2,
+          filename: `${safeSlug}-${pdfMode === 'single_card' ? 'page1' : 'print-booklet'}-${pdfFormat}.pdf`,
+          qrDataUrl,
+          shareUrl,
+          singlePageIndex: pdfMode === 'single_card' ? 0 : undefined,
+        });
+        setStatusMsg({
+          ok: true,
+          text: `Downloaded exact-match ${res.pageCount}-Page Print-Ready PDF (${pdfFormat.toUpperCase()} ${pdfOrientation}) preserving all custom CSS, ornaments & Hindi/English typography.`,
+        });
+        return;
+      }
+
       let nodes: HTMLElement[] = [];
       if (isLocalCardExport) {
         if (pdfMode === 'single_card') {
@@ -357,12 +430,14 @@ export function WeddingExportStudioModal({
         {/* Mode Tabs */}
         <div className="flex flex-wrap gap-2 px-5 sm:px-7 pt-4 border-b border-white/10 pb-3 bg-[#160C11]">
           {[
-            { id: 'png' as ExportStudioTab, label: 'High-Res PNG (1x / 2x / 3x)', icon: ImageIcon },
+            { id: 'png' as ExportStudioTab, label: 'High-Res PNG / JPG (1x–3x)', icon: ImageIcon },
             {
               id: 'pdf' as ExportStudioTab,
-              label: isLocalCardExport
-                ? `Print-Ready PDF (${localExportPages.length}-Page Booklet)`
-                : 'Print-Ready PDF (Card / 4-Page)',
+              label: isCodeStudioExport
+                ? 'Print-Ready PDF (Exact Multi-Page)'
+                : isLocalCardExport
+                  ? `Print-Ready PDF (${localExportPages.length}-Page Booklet)`
+                  : 'Print-Ready PDF (Card / 4-Page)',
               icon: FileText,
             },
             { id: 'video' as ExportStudioTab, label: 'Animated Video Export (5s)', icon: Film },
@@ -399,8 +474,24 @@ export function WeddingExportStudioModal({
               <div className="space-y-4">
                 <div>
                   <p className="text-[11px] uppercase tracking-[0.2em] text-[#E6C574] font-semibold mb-2">
-                    1. Export Resolution
+                    1. Image Format &amp; Resolution
                   </p>
+                  <div className="grid grid-cols-2 gap-2 mb-2.5">
+                    {(['png', 'jpg'] as const).map((fmt) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() => setImageFormat(fmt)}
+                        className={`py-2 px-3 rounded-xl border text-xs font-bold uppercase tracking-wider cursor-pointer transition-all ${
+                          imageFormat === fmt
+                            ? 'border-[#E6C574] bg-[#C6A15B]/20 text-[#FFF5DC]'
+                            : 'border-white/12 bg-white/5 text-white/75 hover:border-white/25'
+                        }`}
+                      >
+                        {fmt === 'png' ? 'PNG (Lossless)' : 'JPG (95% Print/Share)'}
+                      </button>
+                    ))}
+                  </div>
                   <div className="grid grid-cols-3 gap-2">
                     {([1, 2, 3] as const).map((scale) => (
                       <button
@@ -550,7 +641,11 @@ export function WeddingExportStudioModal({
                   className="w-full py-3.5 px-5 rounded-xl font-bold text-xs uppercase tracking-[0.18em] text-[#210A10] bg-gradient-to-r from-[#FCEAC0] via-[#E2B95B] to-[#B8862D] shadow-lg hover:brightness-105 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
                   {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                  <span>{busy ? 'Rendering High-Res PNG...' : `Download ${pngScale}x Print PNG`}</span>
+                  <span>
+                    {busy
+                      ? `Rendering High-Res ${imageFormat.toUpperCase()}...`
+                      : `Download ${pngScale}x Print ${imageFormat.toUpperCase()}`}
+                  </span>
                 </button>
               </div>
             ) : tab === 'pdf' ? (
@@ -833,7 +928,14 @@ export function WeddingExportStudioModal({
                 }}
                 className="shadow-2xl rounded-lg overflow-hidden"
               >
-                {isLocalCardExport && activeLocalPage ? (
+                {isCodeStudioExport ? (
+                  <iframe
+                    title="Code Studio Static Print Preview"
+                    srcDoc={codeStudioPrintPreviewDoc}
+                    sandbox="allow-scripts"
+                    className="w-full h-full border-0 bg-[#140B10]"
+                  />
+                ) : isLocalCardExport && activeLocalPage ? (
                   <AuthenticIndianCardPage
                     page={activeLocalPage}
                     pageIndex={safeLocalPageIdx}

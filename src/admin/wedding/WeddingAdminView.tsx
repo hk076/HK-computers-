@@ -28,9 +28,11 @@ import {
   Quote,
   Bell,
   Crown,
+  Code2,
 } from 'lucide-react';
 import { Button, Card, Loader, useToast } from '../../components/DesignSystem.tsx';
 import { WeddingInvitationRenderer } from '../../components/wedding/WeddingInvitationRenderer.tsx';
+import { WeddingTemplateCodeStudio } from './WeddingTemplateCodeStudio.tsx';
 import {
   createSampleInvitationForTemplate,
   INITIAL_WEDDING_GUEST_CONFIG,
@@ -68,6 +70,7 @@ type WeddingSubTab =
   | 'orders'
   | 'invitations'
   | 'templates'
+  | 'code_studio'
   | 'payments'
   | 'marketing'
   | 'settings';
@@ -163,6 +166,7 @@ export function WeddingAdminView({ api, onNavigate }: WeddingAdminViewProps) {
     template: WeddingTemplate;
   } | null>(null);
   const [editingTemplate, setEditingTemplate] = useState<WeddingTemplate | null>(null);
+  const [codeStudioTemplateId, setCodeStudioTemplateId] = useState<string | null>(null);
   const [addingTemplate, setAddingTemplate] = useState(false);
   const [newTpl, setNewTpl] = useState(EMPTY_NEW_TEMPLATE);
 
@@ -865,6 +869,7 @@ export function WeddingAdminView({ api, onNavigate }: WeddingAdminViewProps) {
     { id: 'orders', label: 'Orders', icon: ShoppingBag, count: stats?.pendingOrders },
     { id: 'invitations', label: 'Invitations', icon: Heart, count: stats?.publishedInvitations },
     { id: 'templates', label: 'Templates', icon: Layers, count: wedding?.templates?.length },
+    { id: 'code_studio', label: 'Template Code Studio', icon: Code2 },
     { id: 'payments', label: 'Payments & RSVPs', icon: CreditCard },
     { id: 'marketing', label: 'Add-ons, Coupons & Content', icon: Tag },
     { id: 'settings', label: 'Pricing & Settings', icon: Settings },
@@ -1525,6 +1530,18 @@ export function WeddingAdminView({ api, onNavigate }: WeddingAdminViewProps) {
                       <span>Preview</span>
                     </Button>
                     <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setCodeStudioTemplateId(tpl.id);
+                          setSubTab('code_studio');
+                        }}
+                        title="Open in Template Code Studio"
+                      >
+                        <Code2 className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Code</span>
+                      </Button>
                       <Button variant="ghost" size="xs" onClick={() => setEditingTemplate({ ...tpl })}>
                         <Edit3 className="w-3.5 h-3.5" />
                         <span>Edit</span>
@@ -1545,6 +1562,17 @@ export function WeddingAdminView({ api, onNavigate }: WeddingAdminViewProps) {
             ))}
           </div>
         </div>
+      )}
+
+      {/* ====================================================================
+          4B. TEMPLATE CODE STUDIO (FULL CODE IDE, LIVE PREVIEW & VERSIONING)
+         ==================================================================== */}
+      {subTab === 'code_studio' && (
+        <WeddingTemplateCodeStudio
+          api={api}
+          initialTemplateId={codeStudioTemplateId}
+          onTemplatesChanged={() => void loadOverview()}
+        />
       )}
 
       {/* ====================================================================

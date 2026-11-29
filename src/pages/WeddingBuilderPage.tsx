@@ -2048,7 +2048,13 @@ export function WeddingBuilderPage() {
                     </h2>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {activeTemplate.customizableSchema?.photos === false ? (
+                    <div className="rounded-2xl border border-[#C6A15B]/35 bg-[#FAF7F2] dark:bg-[#170E13] p-4 text-xs text-[#241B19]/80 dark:text-[#E9D9B8]/80">
+                      This studio-coded template uses curated built-in artwork and backgrounds defined by the designer. Photo uploads are locked for visual layout fidelity.
+                    </div>
+                  ) : null}
+
+                  <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${activeTemplate.customizableSchema?.photos === false ? 'opacity-45 pointer-events-none select-none' : ''}`}>
                     {(
                       [
                         ['couplePhoto', 'Main Couple Hero Photo'],
@@ -2544,45 +2550,53 @@ export function WeddingBuilderPage() {
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold mb-2">Primary Accent Swatch</label>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {THEME_SWATCHES.map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => setDraft({ ...draft, themeColor: hex })}
-                          className={`w-9 h-9 rounded-full border-2 cursor-pointer transition-transform ${
-                            draft.themeColor === hex
-                              ? 'border-[#C6A15B] scale-110'
-                              : 'border-white shadow'
-                          }`}
-                          style={{ backgroundColor: hex }}
-                          aria-label={`Select color ${hex}`}
+                  {activeTemplate.customizableSchema?.text_color !== false ? (
+                    <div>
+                      <label className="block text-xs font-semibold mb-2">Primary Accent Swatch</label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {THEME_SWATCHES.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => setDraft({ ...draft, themeColor: hex })}
+                            className={`w-9 h-9 rounded-full border-2 cursor-pointer transition-transform ${
+                              draft.themeColor === hex
+                                ? 'border-[#C6A15B] scale-110'
+                                : 'border-white shadow'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                            aria-label={`Select color ${hex}`}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          value={draft.themeColor}
+                          onChange={(e) => setDraft({ ...draft, themeColor: e.target.value })}
+                          className="w-9 h-9 rounded-lg cursor-pointer border border-[#C6A15B]/40"
+                          title="Custom Accent Color"
                         />
-                      ))}
-                      <input
-                        type="color"
-                        value={draft.themeColor}
-                        onChange={(e) => setDraft({ ...draft, themeColor: e.target.value })}
-                        className="w-9 h-9 rounded-lg cursor-pointer border border-[#C6A15B]/40"
-                        title="Custom Accent Color"
-                      />
+                      </div>
                     </div>
-                  </div>
+                  ) : null}
 
                   {/* Unified 3D Text Effects & Typography Studio (10 Editable Presets, Hindi Headings, Metallic Foils) */}
-                  <WeddingTextStyleStudio
-                    value={draft.textStyle}
-                    templateSlug={activeTemplate.slug}
-                    groomName={draft.groomName}
-                    brideName={draft.brideName}
-                    hindiHeadingPreset={draft.hindiHeadingPreset}
-                    onChangeHindiHeadingPreset={(preset) =>
-                      setDraft((prev) => ({ ...prev, hindiHeadingPreset: preset }))
-                    }
-                    onChange={(nextStyle) => setDraft({ ...draft, textStyle: nextStyle })}
-                  />
+                  {activeTemplate.customizableSchema?.font_style !== false ? (
+                    <WeddingTextStyleStudio
+                      value={draft.textStyle}
+                      templateSlug={activeTemplate.slug}
+                      groomName={draft.groomName}
+                      brideName={draft.brideName}
+                      hindiHeadingPreset={draft.hindiHeadingPreset}
+                      onChangeHindiHeadingPreset={(preset) =>
+                        setDraft((prev) => ({ ...prev, hindiHeadingPreset: preset }))
+                      }
+                      onChange={(nextStyle) => setDraft({ ...draft, textStyle: nextStyle })}
+                    />
+                  ) : (
+                    <div className="rounded-2xl border border-[#C6A15B]/30 bg-[#FAF7F2] dark:bg-[#170E13] p-4 text-xs text-[#241B19]/75 dark:text-[#E9D9B8]/75">
+                      Typography &amp; 3D foil presets are studio-locked by this template&apos;s custom code configuration.
+                    </div>
+                  )}
 
                   {/* Multi-Page Indian Printed Card & Booklet Editor */}
                   <WeddingMultiPageEditor
@@ -2594,14 +2608,20 @@ export function WeddingBuilderPage() {
                   />
 
                   {/* Wedding Music Studio (8 Uploaded MP3 Tracks + Per-Template Independence + Custom Upload) */}
-                  <WeddingMusicStudioPanel
-                    draft={draft}
-                    template={activeTemplate}
-                    uploadingMusic={uploadingMusic}
-                    onUpdateMusic={handleUpdateMusic}
-                    onUploadCustomMusic={(file) => void handleUploadMusic(file)}
-                    onRestoreDefault={handleRestoreDefaultMusic}
-                  />
+                  {activeTemplate.customizableSchema?.music !== false ? (
+                    <WeddingMusicStudioPanel
+                      draft={draft}
+                      template={activeTemplate}
+                      uploadingMusic={uploadingMusic}
+                      onUpdateMusic={handleUpdateMusic}
+                      onUploadCustomMusic={(file) => void handleUploadMusic(file)}
+                      onRestoreDefault={handleRestoreDefaultMusic}
+                    />
+                  ) : (
+                    <div className="rounded-2xl border border-[#C6A15B]/30 bg-[#FAF7F2] dark:bg-[#170E13] p-4 text-xs text-[#241B19]/75 dark:text-[#E9D9B8]/75">
+                      This template uses a choreographed scene soundtrack managed directly in the template code.
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
                     <div>

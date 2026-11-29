@@ -50,7 +50,14 @@ import type {
   WeddingStoryMilestone,
   WeddingTemplate,
   WeddingTemplateBadge,
+  WeddingTemplateCodeAsset,
+  WeddingTemplateCodeAssetFolder,
+  WeddingTemplateCodeFiles,
+  WeddingTemplateCodeProject,
+  WeddingTemplateCodeType,
+  WeddingTemplateCodeVersion,
   WeddingTemplateMusicSetting,
+  WeddingTemplatePublishedCode,
   WeddingTemplateSlug,
   WeddingTestimonial,
   WeddingTextAnimation,
@@ -73,6 +80,12 @@ import {
 } from '../data/weddingSeed.ts';
 import { normalizeIndianPhone } from '../data/weddingI18n.ts';
 import { HINDI_WRITING_STYLES } from '../data/indianCardPresets.ts';
+import {
+  extractCustomizableSchema,
+  generateStarterCodeFiles,
+  inferTemplateCodeType,
+  parseTemplateJsonSafe,
+} from '../utils/templateCodeEngine.ts';
 
 export interface WeddingRouteDeps {
   getDb: () => CmsDatabase;
@@ -688,6 +701,7 @@ export function ensureWeddingStore(db: CmsDatabase): WeddingDatabase {
   if (!Array.isArray(w.guests)) w.guests = [];
   if (!Array.isArray(w.guestTokens)) w.guestTokens = [];
   if (!Array.isArray(w.reminders)) w.reminders = [];
+  if (!Array.isArray(w.templateCodeProjects)) w.templateCodeProjects = [];
   if (!w.settings) {
     w.settings = createInitialWeddingDatabase().settings;
   } else {
@@ -817,6 +831,37 @@ export function registerWeddingRoutes(app: express.Express, deps: WeddingRouteDe
   // 1. PUBLIC CATALOG & PUBLISHED INVITATION ROUTES
   // =========================================================================
 
+  const hydratePublicTemplate = (
+    wedding: WeddingDatabase,
+    tpl: WeddingTemplate
+  ): WeddingTemplate => {
+    if (!tpl.codeStudioEnabled) {
+      const { publishedCode: _unused, ...clean } = tpl;
+      return clean;
+    }
+    const project = (wedding.templateCodeProjects || []).find(
+      (p) => p.templateId === tpl.id || p.id === tpl.codeProjectId
+    );
+    if (!project || !project.publishedFiles) {
+      const { publishedCode: _unused, ...clean } = tpl;
+      return clean;
+    }
+    const publishedCode: WeddingTemplatePublishedCode = {
+      versionNumber: project.activeVersion || tpl.codeVersion || 1,
+      templateType: project.templateType,
+      files: project.publishedFiles,
+      assets: project.assets || [],
+      publishedAt: project.publishedAt || project.updatedAt,
+    };
+    return {
+      ...tpl,
+      templateType: project.templateType,
+      codeVersion: publishedCode.versionNumber,
+      customizableSchema: extractCustomizableSchema(project.publishedFiles.templateJson),
+      publishedCode,
+    };
+  };
+
   app.get('/api/wedding/catalog', (_req, res) => {
     const wedding = ensureWeddingStore(getDb());
     const envRazorpayId = (process.env.RAZORPAY_KEY_ID || '').trim();
@@ -832,7 +877,8 @@ export function registerWeddingRoutes(app: express.Express, deps: WeddingRouteDe
         .sort((a, b) => a.sortOrder - b.sortOrder),
       templates: wedding.templates
         .filter((t) => t.active)
-        .sort((a, b) => a.sortOrder - b.sortOrder),
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((t) => hydratePublicTemplate(wedding, t)),
       packages: wedding.packages
         .filter((p) => p.active)
         .sort((a, b) => a.sortOrder - b.sortOrder),
@@ -944,9 +990,10 @@ export function registerWeddingRoutes(app: express.Express, deps: WeddingRouteDe
       saveDb(db);
     }
 
-    const template =
+    const rawTemplate =
       wedding.templates.find((t) => t.id === inv.templateId || t.slug === inv.templateSlug) ||
       wedding.templates[0];
+    const template = rawTemplate ? hydratePublicTemplate(wedding, rawTemplate) : rawTemplate;
     const pkg = wedding.packages.find((p) => p.id === inv.packageId) || null;
     const guestMessages = wedding.guestMessages
       .filter((m) => m.invitationId === inv.id && m.approved)
@@ -3847,6 +3894,940 @@ export function registerWeddingRoutes(app: express.Express, deps: WeddingRouteDe
       );
       saveDb(db);
       res.json({ ok: true, settings: wedding.settings });
+    }
+  );
+
+  // =========================================================================
+  // 8. ADMIN TEMPLATE CODE STUDIO (FULL CODE CONTROL, VERSIONING & ASSETS)
+  // =========================================================================
+
+  const VALID_CODE_TEMPLATE_TYPES: WeddingTemplateCodeType[] = [
+    'digital_website',
+    'printable_pdf',
+    'png_jpg_card',
+    'hybrid_qr',
+  ];
+  const VALID_CODE_ASSET_FOLDERS: WeddingTemplateCodeAssetFolder[] = [
+    'music',
+    'images',
+    'videos',
+    'ornaments',
+    'fonts',
+  ];
+
+  const templateAssetsRootDir = path.resolve(uploadsDir, 'wedding-templates');
+  if (!fs.existsSync(templateAssetsRootDir)) {
+    fs.mkdirSync(templateAssetsRootDir, { recursive: true });
+  }
+
+  // Strict Admin-Only + Same-Origin CSRF check for Template Code Studio
+  const requireCodeStudioAdmin: express.RequestHandler = (req: AdminAuthedRequest, res, next) => {
+    const role = req.adminRole || '';
+    if (role !== 'super_admin' && role !== 'admin') {
+      res.status(403).json({
+        error: 'Template Code Studio access is restricted strictly to Super Admin and Admin accounts.',
+      });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+      if (origin && host) {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          if (originHost !== host) {
+            res.status(403).json({ error: 'Cross-origin Code Studio write request blocked.' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: 'Invalid request origin header.' });
+          return;
+        }
+      }
+    }
+    next();
+  };
+
+  function sanitizeSvgMarkup(rawSvg: string): string {
+    return rawSvg
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/javascript\s*:/gi, '')
+      .slice(0, 260000);
+  }
+
+  function sanitizeCodeFilesPayload(
+    raw: unknown,
+    fallback: WeddingTemplateCodeFiles
+  ): WeddingTemplateCodeFiles {
+    const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const take = (key: keyof WeddingTemplateCodeFiles, maxLen = 280000): string => {
+      const val = src[key];
+      if (typeof val !== 'string') return fallback[key];
+      return val.slice(0, maxLen);
+    };
+    return {
+      indexHtml: take('indexHtml', 300000),
+      stylesCss: take('stylesCss', 300000),
+      animationsCss: take('animationsCss', 200000),
+      scriptJs: take('scriptJs', 220000),
+      templateJson: take('templateJson', 100000),
+      ornamentsSvg: sanitizeSvgMarkup(take('ornamentsSvg', 260000)),
+    };
+  }
+
+  function detectCodeAssetBuffer(
+    buf: Buffer,
+    folder: WeddingTemplateCodeAssetFolder,
+    declaredMime: string
+  ): { mime: string; ext: string; sanitizedBuffer?: Buffer } | null {
+    if (buf.length === 0) return null;
+
+    if (folder === 'images') {
+      if (buf.length > 5 * 1024 * 1024) return null;
+      const img = detectImageTypeFromBuffer(buf);
+      return img ? { mime: img.mime, ext: img.ext } : null;
+    }
+
+    if (folder === 'ornaments') {
+      if (buf.length > 2 * 1024 * 1024) return null;
+      const img = detectImageTypeFromBuffer(buf);
+      if (img && (img.ext === 'png' || img.ext === 'webp')) {
+        return { mime: img.mime, ext: img.ext };
+      }
+      const text = buf.toString('utf8').trim();
+      if (
+        (declaredMime.includes('svg') || text.startsWith('<svg') || text.startsWith('<?xml')) &&
+        /<svg[\s>]/i.test(text)
+      ) {
+        const cleanSvg = sanitizeSvgMarkup(text);
+        return {
+          mime: 'image/svg+xml',
+          ext: 'svg',
+          sanitizedBuffer: Buffer.from(cleanSvg, 'utf8'),
+        };
+      }
+      return null;
+    }
+
+    if (folder === 'music') {
+      if (buf.length > 6 * 1024 * 1024) return null;
+      const aud = detectAudioTypeFromBuffer(buf);
+      return aud ? { mime: aud.mime, ext: aud.ext } : null;
+    }
+
+    if (folder === 'videos') {
+      if (buf.length > 8 * 1024 * 1024 || buf.length < 12) return null;
+      // MP4 ISO Base Media container
+      if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+        return { mime: 'video/mp4', ext: 'mp4' };
+      }
+      // WebM EBML header: 1A 45 DF A3
+      if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+        return { mime: 'video/webm', ext: 'webm' };
+      }
+      return null;
+    }
+
+    if (folder === 'fonts') {
+      if (buf.length > 4 * 1024 * 1024 || buf.length < 4) return null;
+      const sig = buf.subarray(0, 4).toString('ascii');
+      if (sig === 'wOF2') return { mime: 'font/woff2', ext: 'woff2' };
+      if (sig === 'wOFF') return { mime: 'font/woff', ext: 'woff' };
+      if (sig === 'OTTO') return { mime: 'font/otf', ext: 'otf' };
+      if (buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) {
+        return { mime: 'font/ttf', ext: 'ttf' };
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  function ensureCodeProjectForTemplate(
+    wedding: WeddingDatabase,
+    tpl: WeddingTemplate,
+    actor: string
+  ): WeddingTemplateCodeProject {
+    wedding.templateCodeProjects = wedding.templateCodeProjects || [];
+    let project = wedding.templateCodeProjects.find(
+      (p) => p.templateId === tpl.id || p.id === tpl.codeProjectId
+    );
+    if (!project) {
+      const now = new Date().toISOString();
+      const templateType = tpl.templateType || inferTemplateCodeType(tpl);
+      const starterFiles = generateStarterCodeFiles(tpl, templateType);
+      project = {
+        id: `wcode-${crypto.randomUUID().slice(0, 8)}`,
+        templateId: tpl.id,
+        templateSlug: tpl.slug,
+        name: tpl.name,
+        templateType,
+        status: 'draft',
+        activeVersion: 0,
+        draftFiles: starterFiles,
+        publishedFiles: undefined,
+        assets: [],
+        versions: [
+          {
+            versionNumber: 1,
+            status: 'draft',
+            notes: 'Initial starter template scaffold generated from studio metadata',
+            createdBy: actor,
+            createdAt: now,
+            files: { ...starterFiles },
+            assets: [],
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: actor,
+      };
+      wedding.templateCodeProjects.push(project);
+      tpl.codeProjectId = project.id;
+      tpl.templateType = templateType;
+    }
+    return project;
+  }
+
+  // 8.1 List all templates + Code Studio project summaries
+  app.get(
+    '/api/admin/wedding/code-studio/projects',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (_req: AdminAuthedRequest, res) => {
+      const wedding = ensureWeddingStore(getDb());
+      const projectByTemplateId = new Map(
+        (wedding.templateCodeProjects || []).map((p) => [p.templateId, p])
+      );
+      const items = wedding.templates
+        .slice()
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((tpl) => {
+          const proj = projectByTemplateId.get(tpl.id);
+          return {
+            templateId: tpl.id,
+            templateSlug: tpl.slug,
+            name: tpl.name,
+            hindiName: tpl.hindiName || '',
+            category: tpl.category,
+            collection: tpl.collection || 'classic',
+            templateType: proj?.templateType || tpl.templateType || inferTemplateCodeType(tpl),
+            active: tpl.active,
+            featured: tpl.featured,
+            codeStudioEnabled: Boolean(tpl.codeStudioEnabled),
+            hasCodeProject: Boolean(proj),
+            publishedVersion: proj?.activeVersion || 0,
+            versionsCount: proj?.versions?.length || 0,
+            assetsCount: proj?.assets?.length || 0,
+            lastPublishedAt: proj?.publishedAt || null,
+            updatedAt: proj?.updatedAt || null,
+            primaryColor: tpl.primaryColor,
+            secondaryColor: tpl.secondaryColor,
+            thumbnailUrl: tpl.thumbnailUrl,
+          };
+        });
+      res.json({ ok: true, items });
+    }
+  );
+
+  // 8.2 Get or auto-initialize a template's full Code Studio project
+  app.get(
+    '/api/admin/wedding/code-studio/projects/:templateId',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const hadProject = Boolean(
+        (wedding.templateCodeProjects || []).find((p) => p.templateId === tpl.id)
+      );
+      const project = ensureCodeProjectForTemplate(wedding, tpl, req.adminUser || 'admin');
+      if (!hadProject) {
+        saveDb(db);
+      }
+      res.json({ ok: true, template: tpl, project });
+    }
+  );
+
+  // 8.3 Create brand-new code template, clone existing, or import JSON source package
+  app.post(
+    '/api/admin/wedding/code-studio/projects',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const b = req.body || {};
+      const mode: 'new' | 'clone' | 'import' =
+        b.mode === 'clone' || b.mode === 'import' ? b.mode : 'new';
+
+      const name = sanitizeString(b.name, 90);
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Template name is required (minimum 2 characters).' });
+        return;
+      }
+
+      const rawSlug = normalizeCustomSlug(b.slug || name);
+      if (!rawSlug || rawSlug.length < 2) {
+        res.status(400).json({ error: 'Valid template slug is required.' });
+        return;
+      }
+      let finalSlug = rawSlug;
+      if (wedding.templates.some((t) => t.slug === finalSlug)) {
+        finalSlug = `${rawSlug}-${crypto.randomBytes(2).toString('hex')}`;
+      }
+
+      const category: WeddingCategorySlug = VALID_CATEGORIES.includes(b.category || b.categorySlug)
+        ? ((b.category || b.categorySlug) as WeddingCategorySlug)
+        : 'hindu';
+      const tier: WeddingPackageTier = VALID_TIERS.includes(b.tier) ? b.tier : 'royal';
+      const templateType: WeddingTemplateCodeType = VALID_CODE_TEMPLATE_TYPES.includes(b.templateType)
+        ? b.templateType
+        : 'digital_website';
+      const primaryColor = sanitizeHexColor(b.primaryColor, '#6E1324');
+      const secondaryColor = sanitizeHexColor(b.secondaryColor || b.accentColor, '#D4AF37');
+      const canvasColor = sanitizeHexColor(b.canvasColor || b.backgroundColor, '#1D080E');
+      const textColor = sanitizeHexColor(
+        b.textColor,
+        templateType === 'printable_pdf' || templateType === 'png_jpg_card' ? '#2A1412' : '#FAF3E6'
+      );
+      const now = new Date().toISOString();
+      const actor = req.adminUser || 'admin';
+
+      let baseTemplate: WeddingTemplate | undefined;
+      if (mode === 'clone' && b.sourceTemplateId) {
+        baseTemplate = wedding.templates.find(
+          (t) => t.id === b.sourceTemplateId || t.slug === b.sourceTemplateId
+        );
+      }
+
+      const newTemplate: WeddingTemplate = {
+        id: `wtpl-${crypto.randomUUID().slice(0, 8)}`,
+        slug: finalSlug as WeddingTemplateSlug,
+        name,
+        hindiName: sanitizeString(b.hindiName, 90) || baseTemplate?.hindiName || '',
+        category,
+        tier,
+        collection:
+          templateType === 'printable_pdf' || templateType === 'png_jpg_card'
+            ? 'indian_local_print'
+            : 'interactive_website',
+        templateType,
+        tagline:
+          sanitizeString(b.tagline, 180) ||
+          baseTemplate?.tagline ||
+          'Custom coded luxury wedding invitation template.',
+        description:
+          sanitizeString(b.description, 400) ||
+          baseTemplate?.description ||
+          'Built with HK Computers Admin Template Code Studio.',
+        layoutStyle: baseTemplate?.layoutStyle || 'code_studio_custom',
+        thumbnailUrl:
+          sanitizeSafeUrl(b.thumbnailUrl) ||
+          baseTemplate?.thumbnailUrl ||
+          '/assets/aistudio/file_000000009bf482088705eb484a1fab1a_0ad47594.png',
+        primaryColor,
+        secondaryColor,
+        canvasColor,
+        textColor,
+        blessingText:
+          sanitizeString(b.blessingText, 120) ||
+          baseTemplate?.blessingText ||
+          '॥ श्री गणेशाय नमः ॥',
+        badge: 'New Design',
+        styleTags: ['royal', 'modern'],
+        defaultOpening: baseTemplate?.defaultOpening || 'envelope',
+        supportedOpenings: ['envelope', 'royal_door', 'gold_foil', 'scroll'],
+        highlights: ['Custom HTML/CSS/JS', '3D & Foil Effects', 'Exact Print Export'],
+        defaultLanguage: VALID_LANGUAGES.includes(b.defaultLanguage)
+          ? b.defaultLanguage
+          : baseTemplate?.defaultLanguage || 'English',
+        featured: Boolean(b.featured),
+        active: b.active !== false,
+        sortOrder: wedding.templates.length + 1,
+        sections: {
+          openingScreen: true,
+          countdown: true,
+          couplePhotos: true,
+          events: true,
+          venueMap: true,
+          gallery: true,
+          rsvp: true,
+          guestWishes: true,
+          qrCode: true,
+        },
+        codeStudioEnabled: false,
+        codeVersion: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      let starterFiles = generateStarterCodeFiles(newTemplate, templateType);
+      let clonedAssets: WeddingTemplateCodeAsset[] = [];
+
+      if (mode === 'clone' && baseTemplate) {
+        const sourceProject = ensureCodeProjectForTemplate(wedding, baseTemplate, actor);
+        const srcFiles = sourceProject.publishedFiles || sourceProject.draftFiles;
+        const parsedJson = parseTemplateJsonSafe(srcFiles.templateJson);
+        const updatedJsonObj = {
+          ...(parsedJson.config || {}),
+          name: newTemplate.name,
+          slug: newTemplate.slug,
+          category: newTemplate.category,
+          templateType,
+        };
+        starterFiles = {
+          ...srcFiles,
+          templateJson: JSON.stringify(updatedJsonObj, null, 2),
+        };
+        clonedAssets = (sourceProject.assets || []).map((a) => ({
+          ...a,
+          id: `wasset-${crypto.randomUUID().slice(0, 8)}`,
+        }));
+      } else if (mode === 'import' && b.files && typeof b.files === 'object') {
+        starterFiles = sanitizeCodeFilesPayload(b.files, starterFiles);
+      }
+
+      const project: WeddingTemplateCodeProject = {
+        id: `wcode-${crypto.randomUUID().slice(0, 8)}`,
+        templateId: newTemplate.id,
+        templateSlug: newTemplate.slug,
+        name: newTemplate.name,
+        templateType,
+        status: 'draft',
+        activeVersion: 0,
+        draftFiles: starterFiles,
+        publishedFiles: undefined,
+        assets: clonedAssets,
+        versions: [
+          {
+            versionNumber: 1,
+            status: 'draft',
+            notes:
+              mode === 'clone'
+                ? `Cloned from ${baseTemplate?.name || 'existing template'}`
+                : mode === 'import'
+                  ? 'Imported from JSON template source package'
+                  : `Created new ${templateType} template in Code Studio`,
+            createdBy: actor,
+            createdAt: now,
+            files: { ...starterFiles },
+            assets: [...clonedAssets],
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: actor,
+      };
+
+      newTemplate.codeProjectId = project.id;
+      newTemplate.customizableSchema = extractCustomizableSchema(starterFiles.templateJson);
+
+      wedding.templates.unshift(newTemplate);
+      wedding.templateCodeProjects = wedding.templateCodeProjects || [];
+      wedding.templateCodeProjects.unshift(project);
+
+      logActivity(
+        actor,
+        'CREATE_CODE_TEMPLATE',
+        'Template Code Studio',
+        `${mode.toUpperCase()} template ${newTemplate.name} (${newTemplate.slug})`,
+        req
+      );
+      saveDb(db);
+      res.status(201).json({ ok: true, template: newTemplate, project });
+    }
+  );
+
+  // 8.4 Save draft code files (with optional version snapshot)
+  app.put(
+    '/api/admin/wedding/code-studio/projects/:templateId/draft',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const b = req.body || {};
+
+      const nextFiles = sanitizeCodeFilesPayload(b.files, project.draftFiles);
+      if (VALID_CODE_TEMPLATE_TYPES.includes(b.templateType)) {
+        project.templateType = b.templateType;
+        tpl.templateType = b.templateType;
+      }
+
+      const now = new Date().toISOString();
+      project.draftFiles = nextFiles;
+      project.updatedAt = now;
+      project.updatedBy = actor;
+
+      const createSnapshot = b.createSnapshot !== false;
+      if (createSnapshot) {
+        const nextVersionNumber =
+          project.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
+        project.versions.unshift({
+          versionNumber: nextVersionNumber,
+          status: 'draft',
+          notes:
+            sanitizeString(b.note || b.notes, 200) ||
+            `Draft saved (${new Date(now).toLocaleTimeString()})`,
+          createdBy: actor,
+          createdAt: now,
+          files: { ...nextFiles },
+          assets: [...project.assets],
+        });
+        if (project.versions.length > 35) {
+          project.versions = project.versions.slice(0, 35);
+        }
+      }
+
+      logActivity(
+        actor,
+        'SAVE_CODE_TEMPLATE_DRAFT',
+        'Template Code Studio',
+        `Saved draft for ${tpl.name} (${tpl.slug})`,
+        req
+      );
+      saveDb(db);
+      res.json({ ok: true, template: tpl, project });
+    }
+  );
+
+  // 8.5 Publish draft to live marketplace & customer builder (with automatic backup)
+  app.post(
+    '/api/admin/wedding/code-studio/projects/:templateId/publish',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const b = req.body || {};
+
+      const filesToPublish = b.files
+        ? sanitizeCodeFilesPayload(b.files, project.draftFiles)
+        : { ...project.draftFiles };
+
+      const parsedJson = parseTemplateJsonSafe(filesToPublish.templateJson);
+      if (parsedJson.error || !parsedJson.config) {
+        res.status(400).json({
+          error: `Cannot publish: template.json is invalid (${parsedJson.error || 'Malformed JSON'}).`,
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      let maxVer = project.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0);
+
+      // Automatic backup of currently published version before overwriting
+      if (project.publishedFiles && project.activeVersion > 0) {
+        maxVer += 1;
+        project.versions.unshift({
+          versionNumber: maxVer,
+          status: 'backup',
+          notes: `Auto-backup of live v${project.activeVersion} before publishing update`,
+          createdBy: actor,
+          createdAt: now,
+          files: { ...project.publishedFiles },
+          assets: [...project.assets],
+        });
+      }
+
+      maxVer += 1;
+      const newLiveVersion = (project.activeVersion || 0) + 1;
+      project.draftFiles = { ...filesToPublish };
+      project.publishedFiles = { ...filesToPublish };
+      project.activeVersion = newLiveVersion;
+      project.status = 'published';
+      project.publishedAt = now;
+      project.updatedAt = now;
+      project.updatedBy = actor;
+
+      const meta = parsedJson.config;
+      if (VALID_CODE_TEMPLATE_TYPES.includes(b.templateType)) {
+        project.templateType = b.templateType;
+      } else if (
+        meta.templateType &&
+        VALID_CODE_TEMPLATE_TYPES.includes(meta.templateType)
+      ) {
+        project.templateType = meta.templateType;
+      }
+
+      project.versions.unshift({
+        versionNumber: maxVer,
+        status: 'published',
+        notes: sanitizeString(b.note || b.notes, 200) || `Published live release v${newLiveVersion}`,
+        createdBy: actor,
+        createdAt: now,
+        files: { ...filesToPublish },
+        assets: [...project.assets],
+      });
+      if (project.versions.length > 40) {
+        project.versions = project.versions.slice(0, 40);
+      }
+
+      // Sync safe metadata from template.json back to WeddingTemplate without breaking slugs/IDs
+      if (typeof meta.name === 'string' && meta.name.trim().length >= 2) {
+        tpl.name = sanitizeString(meta.name, 90);
+        project.name = tpl.name;
+      }
+      if (meta.category && VALID_CATEGORIES.includes(meta.category)) {
+        tpl.category = meta.category;
+      }
+      if (meta.tier && VALID_TIERS.includes(meta.tier)) {
+        tpl.tier = meta.tier;
+      }
+      if (typeof meta.primaryColor === 'string') {
+        tpl.primaryColor = sanitizeHexColor(meta.primaryColor, tpl.primaryColor);
+      }
+      if (typeof meta.secondaryColor === 'string') {
+        tpl.secondaryColor = sanitizeHexColor(meta.secondaryColor, tpl.secondaryColor);
+      }
+      if (typeof meta.canvasColor === 'string') {
+        tpl.canvasColor = sanitizeHexColor(meta.canvasColor, tpl.canvasColor);
+      }
+      if (typeof meta.textColor === 'string') {
+        tpl.textColor = sanitizeHexColor(meta.textColor, tpl.textColor);
+      }
+      tpl.templateType = project.templateType;
+      tpl.codeStudioEnabled = true;
+      tpl.codeProjectId = project.id;
+      tpl.codeVersion = newLiveVersion;
+      tpl.customizableSchema = extractCustomizableSchema(filesToPublish.templateJson);
+      tpl.updatedAt = now;
+
+      logActivity(
+        actor,
+        'PUBLISH_CODE_TEMPLATE',
+        'Template Code Studio',
+        `Published ${tpl.name} (${tpl.slug}) live release v${newLiveVersion}`,
+        req
+      );
+      saveDb(db);
+      res.json({ ok: true, template: tpl, project });
+    }
+  );
+
+  // 8.6 Rollback to any previous version (either restore to draft or publish immediately)
+  app.post(
+    '/api/admin/wedding/code-studio/projects/:templateId/rollback',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const b = req.body || {};
+      const targetVersionNumber = Number(b.versionNumber);
+      const publishNow = Boolean(b.publishNow);
+
+      const target = project.versions.find((v) => v.versionNumber === targetVersionNumber);
+      if (!target) {
+        res.status(404).json({ error: 'Target template version not found.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      let maxVer = project.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0);
+
+      // Backup current state before rollback
+      if (publishNow && project.publishedFiles) {
+        maxVer += 1;
+        project.versions.unshift({
+          versionNumber: maxVer,
+          status: 'backup',
+          notes: `Auto-backup before rollback to snapshot #${target.versionNumber}`,
+          createdBy: actor,
+          createdAt: now,
+          files: { ...project.publishedFiles },
+          assets: [...project.assets],
+        });
+      }
+
+      project.draftFiles = { ...target.files };
+      project.updatedAt = now;
+      project.updatedBy = actor;
+
+      maxVer += 1;
+      if (publishNow) {
+        const nextLiveVer = (project.activeVersion || 0) + 1;
+        project.publishedFiles = { ...target.files };
+        project.activeVersion = nextLiveVer;
+        project.status = 'published';
+        project.publishedAt = now;
+        tpl.codeStudioEnabled = true;
+        tpl.codeVersion = nextLiveVer;
+        tpl.customizableSchema = extractCustomizableSchema(target.files.templateJson);
+        tpl.updatedAt = now;
+      }
+
+      const rollbackRecord: WeddingTemplateCodeVersion = {
+        versionNumber: maxVer,
+        status: publishNow ? 'published' : 'draft',
+        notes: `Rolled back ${publishNow ? 'live & draft' : 'draft'} to snapshot #${target.versionNumber}`,
+        createdBy: actor,
+        createdAt: now,
+        files: { ...target.files },
+        assets: [...project.assets],
+      };
+      project.versions.unshift(rollbackRecord);
+
+      logActivity(
+        actor,
+        'ROLLBACK_CODE_TEMPLATE',
+        'Template Code Studio',
+        `Rolled back ${tpl.name} to snapshot #${target.versionNumber} (publishNow=${publishNow})`,
+        req
+      );
+      saveDb(db);
+      res.json({ ok: true, template: tpl, project });
+    }
+  );
+
+  // 8.7 Toggle live Code Studio override on/off (allows reverting an existing built-in template safely)
+  app.post(
+    '/api/admin/wedding/code-studio/projects/:templateId/toggle-code-mode',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const enabled = Boolean(req.body?.enabled);
+      if (enabled && !project.publishedFiles) {
+        res.status(400).json({ error: 'Publish this code project first before activating live code mode.' });
+        return;
+      }
+      tpl.codeStudioEnabled = enabled;
+      tpl.updatedAt = new Date().toISOString();
+      logActivity(
+        actor,
+        'TOGGLE_CODE_TEMPLATE_MODE',
+        'Template Code Studio',
+        `${enabled ? 'Enabled' : 'Disabled'} live Code Studio renderer for ${tpl.name}`,
+        req
+      );
+      saveDb(db);
+      res.json({ ok: true, template: tpl, project });
+    }
+  );
+
+  // 8.8 Secure Multi-Type Template Asset Upload (images, ornaments/SVG, music, videos, fonts)
+  app.post(
+    '/api/admin/wedding/code-studio/projects/:templateId/assets',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const b = req.body || {};
+      const folder: WeddingTemplateCodeAssetFolder = VALID_CODE_ASSET_FOLDERS.includes(b.folder)
+        ? b.folder
+        : 'images';
+      const dataUrl = typeof b.dataUrl === 'string' ? b.dataUrl : '';
+      const rawName = sanitizeString(b.name, 80) || 'asset';
+      const replaceAssetId = sanitizeString(b.replaceAssetId, 60);
+
+      const match = /^data:([a-z0-9.+\-\/]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+      if (!match) {
+        res.status(400).json({ error: 'Invalid base64 data URL payload.' });
+        return;
+      }
+
+      const declaredMime = match[1].toLowerCase();
+      const rawBuffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+      const detected = detectCodeAssetBuffer(rawBuffer, folder, declaredMime);
+      if (!detected) {
+        res.status(400).json({
+          error: `Unsupported or oversized file for assets/${folder}/. Check file signature and size limits (Images ≤ 5MB, Ornaments ≤ 2MB, Music ≤ 6MB, Video ≤ 8MB, Fonts ≤ 4MB).`,
+        });
+        return;
+      }
+
+      const finalBuffer = detected.sanitizedBuffer || rawBuffer;
+      const safeSlug = normalizeCustomSlug(tpl.slug) || 'template';
+      const baseLabel =
+        rawName
+          .replace(/\.[^.]+$/, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 40) || 'asset';
+      const diskFilename = `${baseLabel}-${crypto.randomBytes(5).toString('hex')}.${detected.ext}`;
+
+      const targetDir = path.resolve(templateAssetsRootDir, safeSlug, folder);
+      if (!targetDir.startsWith(templateAssetsRootDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid asset folder destination.' });
+        return;
+      }
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      const destPath = path.resolve(targetDir, diskFilename);
+      if (!destPath.startsWith(targetDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid asset filename.' });
+        return;
+      }
+
+      fs.writeFileSync(destPath, finalBuffer);
+
+      const publicUrl = `/uploads/wedding-templates/${safeSlug}/${folder}/${diskFilename}`;
+      const now = new Date().toISOString();
+      const logicalName = `${baseLabel}.${detected.ext}`;
+
+      let assetRecord: WeddingTemplateCodeAsset;
+      const existingIdx = replaceAssetId
+        ? project.assets.findIndex((a) => a.id === replaceAssetId)
+        : -1;
+
+      if (existingIdx >= 0) {
+        const old = project.assets[existingIdx];
+        if (old.url.startsWith('/uploads/wedding-templates/')) {
+          const oldRel = old.url.replace(/^\/uploads\/wedding-templates\//, '');
+          const oldPath = path.resolve(templateAssetsRootDir, oldRel);
+          if (oldPath.startsWith(templateAssetsRootDir + path.sep) && fs.existsSync(oldPath)) {
+            try {
+              fs.unlinkSync(oldPath);
+            } catch {
+              // Non-fatal cleanup
+            }
+          }
+        }
+        assetRecord = {
+          ...old,
+          folder,
+          name: old.name,
+          url: publicUrl,
+          mime: detected.mime,
+          sizeBytes: finalBuffer.length,
+          uploadedAt: now,
+        };
+        project.assets[existingIdx] = assetRecord;
+      } else {
+        assetRecord = {
+          id: `wasset-${crypto.randomUUID().slice(0, 8)}`,
+          folder,
+          name: logicalName,
+          url: publicUrl,
+          mime: detected.mime,
+          sizeBytes: finalBuffer.length,
+          uploadedAt: now,
+        };
+        project.assets.unshift(assetRecord);
+      }
+      project.updatedAt = now;
+      project.updatedBy = actor;
+
+      logActivity(
+        actor,
+        'UPLOAD_CODE_TEMPLATE_ASSET',
+        'Template Code Studio',
+        `Uploaded ${folder}/${assetRecord.name} (${finalBuffer.length} bytes) to ${tpl.slug}`,
+        req
+      );
+      saveDb(db);
+      res.status(201).json({ ok: true, asset: assetRecord, assets: project.assets });
+    }
+  );
+
+  // 8.9 Delete Template Asset (with safe confined file cleanup)
+  app.delete(
+    '/api/admin/wedding/code-studio/projects/:templateId/assets/:assetId',
+    requireAdminAuth,
+    requireCodeStudioAdmin,
+    (req: AdminAuthedRequest, res) => {
+      const db = getDb();
+      const wedding = ensureWeddingStore(db);
+      const tpl = wedding.templates.find(
+        (t) => t.id === req.params.templateId || t.slug === req.params.templateId
+      );
+      if (!tpl) {
+        res.status(404).json({ error: 'Wedding template not found.' });
+        return;
+      }
+      const actor = req.adminUser || 'admin';
+      const project = ensureCodeProjectForTemplate(wedding, tpl, actor);
+      const asset = project.assets.find((a) => a.id === req.params.assetId);
+      if (!asset) {
+        res.status(404).json({ error: 'Asset not found.' });
+        return;
+      }
+
+      if (asset.url.startsWith('/uploads/wedding-templates/')) {
+        const rel = asset.url.replace(/^\/uploads\/wedding-templates\//, '');
+        const resolved = path.resolve(templateAssetsRootDir, rel);
+        if (resolved.startsWith(templateAssetsRootDir + path.sep) && fs.existsSync(resolved)) {
+          try {
+            fs.unlinkSync(resolved);
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+
+      project.assets = project.assets.filter((a) => a.id !== req.params.assetId);
+      project.updatedAt = new Date().toISOString();
+      project.updatedBy = actor;
+
+      logActivity(
+        actor,
+        'DELETE_CODE_TEMPLATE_ASSET',
+        'Template Code Studio',
+        `Deleted asset ${asset.folder}/${asset.name} from ${tpl.slug}`,
+        req
+      );
+      saveDb(db);
+      res.json({ ok: true, assets: project.assets });
     }
   );
 }

@@ -1,17 +1,21 @@
-import { toPng } from 'html-to-image';
+import { toJpeg, toPng } from 'html-to-image';
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
 import type {
   PublicPersonalizedGuest,
   WeddingInvitation,
   WeddingTemplate,
+  WeddingTemplateCodeAsset,
+  WeddingTemplateCodeFiles,
 } from '../types/wedding.ts';
 import { resolveWeddingTextStyle } from '../data/weddingTextEngine.ts';
 import { resolveWeddingMusicPreset } from '../data/interactiveTemplatesData.ts';
 import { CURATED_CLOSING_BLESSINGS, CURATED_GANESH_VANDANA_SHLOKAS } from '../data/indianCardPresets.ts';
+import { compileTemplateCodeDocument } from './templateCodeEngine.ts';
 
 export type ExportPdfPageSize = 'a4' | 'a5' | 'card_5x7';
 export type ExportOrientation = 'portrait' | 'landscape';
+export type ExportImageFormat = 'png' | 'jpg';
 
 async function ensureFontsAndImagesReady(node?: HTMLElement | null) {
   if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -81,6 +85,39 @@ export async function captureDomNodeToPngDataUrl(
   });
 }
 
+export async function captureDomNodeToImageDataUrl(
+  node: HTMLElement,
+  options: {
+    format?: ExportImageFormat;
+    pixelRatio?: number;
+    backgroundColor?: string;
+    quality?: number;
+  } = {}
+): Promise<string> {
+  await ensureFontsAndImagesReady(node);
+  const pixelRatio = Math.max(1, Math.min(3, options.pixelRatio ?? 2));
+  const common = {
+    cacheBust: true,
+    pixelRatio,
+    skipAutoScale: true,
+    backgroundColor:
+      options.backgroundColor || (options.format === 'jpg' ? '#1A0A0F' : undefined),
+    filter: (el: HTMLElement) => {
+      if (el instanceof HTMLElement && el.dataset?.exportSkip === 'true') {
+        return false;
+      }
+      return true;
+    },
+  };
+  if (options.format === 'jpg') {
+    return await toJpeg(node, {
+      ...common,
+      quality: options.quality ?? 0.95,
+    });
+  }
+  return await toPng(node, common);
+}
+
 export function triggerDataUrlDownload(dataUrl: string, filename: string) {
   const link = document.createElement('a');
   link.download = filename;
@@ -88,6 +125,25 @@ export function triggerDataUrlDownload(dataUrl: string, filename: string) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+}
+
+/**
+ * Downloads a high-resolution PNG or JPG directly from the unified DOM export card surface.
+ */
+export async function downloadHighResImageFromNode(params: {
+  node: HTMLElement;
+  filename: string;
+  format: ExportImageFormat;
+  pixelRatio: 1 | 2 | 3;
+  backgroundColor?: string;
+}): Promise<string> {
+  const dataUrl = await captureDomNodeToImageDataUrl(params.node, {
+    format: params.format,
+    pixelRatio: params.pixelRatio,
+    backgroundColor: params.backgroundColor,
+  });
+  triggerDataUrlDownload(dataUrl, params.filename);
+  return dataUrl;
 }
 
 /**
@@ -99,12 +155,227 @@ export async function downloadHighResPngFromNode(params: {
   pixelRatio: 1 | 2 | 3;
   backgroundColor?: string;
 }): Promise<string> {
-  const dataUrl = await captureDomNodeToPngDataUrl(params.node, {
-    pixelRatio: params.pixelRatio,
-    backgroundColor: params.backgroundColor,
+  return await downloadHighResImageFromNode({ ...params, format: 'png' });
+}
+
+/**
+ * Mounts compiled static HTML/CSS/SVG of a Code Studio template inside an offscreen
+ * isolated container (stripping all scripts & inline event attributes for safety) so
+ * html-to-image captures the exact live typography, 3D foil gradients, shadows, borders,
+ * photography, SVG ornaments, and multi-page [data-print-page] blocks 1:1.
+ */
+async function mountIsolatedCodeTemplateForExport(params: {
+  files: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+  invitation: WeddingInvitation;
+  template: WeddingTemplate;
+  widthPx: number;
+  heightPx: number;
+  qrDataUrl?: string;
+  shareUrl?: string;
+}): Promise<{
+  host: HTMLDivElement;
+  surface: HTMLDivElement;
+  printPages: HTMLElement[];
+  cleanup: () => void;
+}> {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const compiledHtml = compileTemplateCodeDocument(params.files, params.assets, {
+    invitation: params.invitation,
+    template: params.template,
+    assetBaseUrl: origin,
+    staticExportMode: true,
+    mode: 'pdf_preview',
+    qrDataUrl: params.qrDataUrl,
   });
-  triggerDataUrlDownload(dataUrl, params.filename);
-  return dataUrl;
+
+  const parser = new DOMParser();
+  const parsedDoc = parser.parseFromString(compiledHtml, 'text/html');
+
+  // Strip every <script> and inline event handler for zero-execution safe static capture
+  parsedDoc.querySelectorAll('script, iframe, object, embed').forEach((el) => el.remove());
+  parsedDoc.querySelectorAll('*').forEach((el) => {
+    Array.from(el.attributes).forEach((attr) => {
+      if (attr.name.toLowerCase().startsWith('on')) {
+        el.removeAttribute(attr.name);
+      }
+    });
+  });
+
+  // Load any Google Font stylesheets into parent document head once so Devanagari/Display fonts render sharply
+  const linkTags = Array.from(parsedDoc.head.querySelectorAll('link[rel="stylesheet"]'));
+  linkTags.forEach((lnk) => {
+    const href = lnk.getAttribute('href');
+    if (href && !document.head.querySelector(`link[href="${CSS.escape(href)}"]`)) {
+      const injected = document.createElement('link');
+      injected.rel = 'stylesheet';
+      injected.href = href;
+      document.head.appendChild(injected);
+    }
+  });
+
+  const host = document.createElement('div');
+  host.setAttribute('aria-hidden', 'true');
+  host.style.position = 'fixed';
+  host.style.left = '-99999px';
+  host.style.top = '0px';
+  host.style.width = `${params.widthPx}px`;
+  host.style.pointerEvents = 'none';
+  host.style.zIndex = '-1';
+  host.style.opacity = '1';
+
+  const surface = document.createElement('div');
+  surface.className = 'hk-code-export-root hk-export-static';
+  surface.style.width = `${params.widthPx}px`;
+  surface.style.minHeight = `${params.heightPx}px`;
+  surface.style.position = 'relative';
+  surface.style.overflow = 'hidden';
+  surface.style.background = params.template.canvasColor || '#1A0A0F';
+
+  // Scope styles carefully to .hk-code-export-root so html/body rules apply cleanly without affecting parent page
+  const styleText = Array.from(parsedDoc.head.querySelectorAll('style'))
+    .map((s) => s.textContent || '')
+    .join('\n')
+    .replace(/(^|[}\n,])\s*(html|body)(?=[\s,{:.])/gim, '$1 .hk-code-export-root');
+
+  const styleEl = document.createElement('style');
+  styleEl.textContent = `
+    .hk-code-export-root, .hk-code-export-root * { box-sizing: border-box; }
+    .hk-code-export-root * { animation: none !important; transition: none !important; }
+    .hk-code-export-root [data-envelope-stage],
+    .hk-code-export-root .envelope-overlay,
+    .hk-code-export-root .hk-audio-bar,
+    .hk-code-export-root [data-export-skip="true"] { display: none !important; }
+    ${styleText}
+  `;
+
+  surface.appendChild(styleEl);
+
+  const contentWrapper = document.createElement('div');
+  contentWrapper.className = 'hk-code-export-body';
+  contentWrapper.style.width = '100%';
+  contentWrapper.innerHTML = parsedDoc.body.innerHTML;
+  surface.appendChild(contentWrapper);
+
+  host.appendChild(surface);
+  document.body.appendChild(host);
+
+  await ensureFontsAndImagesReady(surface);
+  // Allow 1 frame for fonts & gradient clips to paint
+  await new Promise((r) => window.requestAnimationFrame(() => window.requestAnimationFrame(r)));
+
+  const printPages = Array.from(
+    surface.querySelectorAll<HTMLElement>('[data-print-page]')
+  );
+
+  const cleanup = () => {
+    if (host.parentNode) {
+      host.parentNode.removeChild(host);
+    }
+  };
+
+  return { host, surface, printPages, cleanup };
+}
+
+/**
+ * Exact-match High-Res PNG or JPG export for Admin Code Studio templates.
+ */
+export async function exportCodeTemplateToImage(params: {
+  files: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+  invitation: WeddingInvitation;
+  template: WeddingTemplate;
+  format: ExportImageFormat;
+  pixelRatio: 1 | 2 | 3;
+  widthPx: number;
+  heightPx: number;
+  pageIndex?: number;
+  filename: string;
+  qrDataUrl?: string;
+  shareUrl?: string;
+}): Promise<{ dataUrl: string; pageCount: number }> {
+  const mounted = await mountIsolatedCodeTemplateForExport(params);
+  try {
+    const pages = mounted.printPages;
+    const targetNode =
+      pages.length > 0 && typeof params.pageIndex === 'number'
+        ? pages[Math.max(0, Math.min(params.pageIndex, pages.length - 1))]
+        : pages.length === 1
+          ? pages[0]
+          : mounted.surface;
+
+    // Ensure explicit capture dimensions on chosen page node
+    if (targetNode !== mounted.surface) {
+      targetNode.style.width = `${params.widthPx}px`;
+      targetNode.style.minHeight = `${params.heightPx}px`;
+    }
+
+    const dataUrl = await captureDomNodeToImageDataUrl(targetNode, {
+      format: params.format,
+      pixelRatio: params.pixelRatio,
+      backgroundColor: params.template.canvasColor || '#1A0A0F',
+    });
+    triggerDataUrlDownload(dataUrl, params.filename);
+    return { dataUrl, pageCount: Math.max(1, pages.length) };
+  } finally {
+    mounted.cleanup();
+  }
+}
+
+/**
+ * Exact-match Print-Ready Multi-Page PDF export for Admin Code Studio templates.
+ * Captures every [data-print-page] (or full static invitation) with 1:1 visual parity.
+ */
+export async function exportCodeTemplateToPdf(params: {
+  files: WeddingTemplateCodeFiles;
+  assets: WeddingTemplateCodeAsset[];
+  invitation: WeddingInvitation;
+  template: WeddingTemplate;
+  pageSize: ExportPdfPageSize;
+  orientation: ExportOrientation;
+  pixelRatio?: number;
+  filename: string;
+  qrDataUrl?: string;
+  shareUrl?: string;
+  singlePageIndex?: number;
+}): Promise<{ pageCount: number }> {
+  const widthPx = params.orientation === 'landscape' ? 1260 : 900;
+  const heightPx = params.orientation === 'landscape' ? 880 : 1260;
+  const mounted = await mountIsolatedCodeTemplateForExport({
+    files: params.files,
+    assets: params.assets,
+    invitation: params.invitation,
+    template: params.template,
+    widthPx,
+    heightPx,
+    qrDataUrl: params.qrDataUrl,
+    shareUrl: params.shareUrl,
+  });
+
+  try {
+    let nodes: HTMLElement[] =
+      mounted.printPages.length > 0 ? mounted.printPages : [mounted.surface];
+    if (typeof params.singlePageIndex === 'number' && nodes.length > 1) {
+      const idx = Math.max(0, Math.min(params.singlePageIndex, nodes.length - 1));
+      nodes = [nodes[idx]];
+    }
+    nodes.forEach((n) => {
+      n.style.width = `${widthPx}px`;
+      n.style.minHeight = `${heightPx}px`;
+    });
+
+    await downloadPremiumPdfFromNodes({
+      nodes,
+      filename: params.filename,
+      pageSize: params.pageSize,
+      orientation: params.orientation,
+      pixelRatio: params.pixelRatio ?? 2,
+      backgroundColor: params.template.canvasColor || '#1A0A0F',
+    });
+    return { pageCount: nodes.length };
+  } finally {
+    mounted.cleanup();
+  }
 }
 
 /**
